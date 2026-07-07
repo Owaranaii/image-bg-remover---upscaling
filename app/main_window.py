@@ -55,6 +55,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
+        self.setMinimumSize(900, 600)
         self.resize(1200, 800)
 
         self._remover = BackgroundRemover()
@@ -114,30 +115,6 @@ class MainWindow(QMainWindow):
         about_action.triggered.connect(self._on_about)
         help_menu.addAction(about_action)
 
-        # Full screen hides the native title bar (and its minimize/close
-        # buttons) on most platforms, so provide in-app equivalents.
-        window_controls = QWidget()
-        window_controls_layout = QHBoxLayout(window_controls)
-        window_controls_layout.setContentsMargins(0, 0, 4, 0)
-        window_controls_layout.setSpacing(4)
-
-        self._minimize_button = QPushButton("\u2013")  # en dash, reads as a minimize glyph
-        self._minimize_button.setToolTip("Minimize")
-        self._minimize_button.setFixedSize(28, 24)
-        self._minimize_button.clicked.connect(self.showMinimized)
-        window_controls_layout.addWidget(self._minimize_button)
-
-        self._close_button = QPushButton("\u2715")  # multiplication X, reads as a close glyph
-        self._close_button.setToolTip("Close")
-        self._close_button.setFixedSize(28, 24)
-        self._close_button.setStyleSheet(
-            "QPushButton:hover { background-color: #e81123; color: white; }"
-        )
-        self._close_button.clicked.connect(self.close)
-        window_controls_layout.addWidget(self._close_button)
-
-        menu_bar.setCornerWidget(window_controls, Qt.TopRightCorner)
-
     def _build_central_widget(self) -> None:
         tabs = QTabWidget()
         tabs.addTab(self._build_bg_removal_tab(), "Background Removal")
@@ -164,7 +141,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignTop)
 
-        # File selection
         self._open_button = QPushButton("Open Image...")
         self._open_button.clicked.connect(self._on_open_image)
         layout.addWidget(self._open_button)
@@ -174,21 +150,23 @@ class MainWindow(QMainWindow):
         self._file_label.setStyleSheet("color: gray;")
         layout.addWidget(self._file_label)
 
-        # Model selection
         model_group = QGroupBox("Model")
         model_layout = QVBoxLayout(model_group)
         self._model_combo = QComboBox()
         self._model_combo.addItems(list(AVAILABLE_MODELS.keys()))
         self._model_combo.setCurrentText(DEFAULT_MODEL_LABEL)
+        self._configure_elided_combo(self._model_combo)
         model_layout.addWidget(self._model_combo)
         layout.addWidget(model_group)
 
-        # Alpha matting options
         alpha_group = QGroupBox("Alpha Matting")
         alpha_group.setCheckable(True)
         alpha_group.setChecked(False)
         self._alpha_matting_group = alpha_group
         alpha_form = QFormLayout(alpha_group)
+        # Stack each label above its field instead of side-by-side, so long
+        # labels wrap/fit properly in the narrow left-side panel.
+        alpha_form.setRowWrapPolicy(QFormLayout.WrapAllRows)
 
         self._fg_threshold_spin = QSpinBox()
         self._fg_threshold_spin.setRange(0, 255)
@@ -207,7 +185,6 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(alpha_group)
 
-        # Mask / post-process / background color options
         options_group = QGroupBox("Output Options")
         options_layout = QVBoxLayout(options_group)
 
@@ -231,7 +208,6 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(options_group)
 
-        # Magic wand selection tools
         wand_group = QGroupBox("Magic Wand")
         wand_layout = QVBoxLayout(wand_group)
 
@@ -285,7 +261,6 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(wand_group)
 
-        # Action buttons
         self._remove_bg_button = QPushButton("Remove Background")
         self._remove_bg_button.setEnabled(False)
         self._remove_bg_button.clicked.connect(self._on_remove_background)
@@ -316,9 +291,10 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._original_viewer = ImageViewer("Original", selectable=True)
+        self._original_viewer = ImageViewer("Original", selectable=True, accept_drops=True)
         self._result_viewer = ImageViewer("Background Removed")
         self._original_viewer.pixel_clicked.connect(self._on_wand_click)
+        self._original_viewer.file_dropped.connect(self._on_image_dropped)
 
         layout.addWidget(self._original_viewer)
         layout.addWidget(self._result_viewer)
@@ -338,7 +314,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(content)
         layout.setAlignment(Qt.AlignTop)
 
-        # File selection
         self._upscale_open_button = QPushButton("Open Image...")
         self._upscale_open_button.clicked.connect(self._on_upscale_open_image)
         layout.addWidget(self._upscale_open_button)
@@ -348,7 +323,6 @@ class MainWindow(QMainWindow):
         self._upscale_file_label.setStyleSheet("color: gray;")
         layout.addWidget(self._upscale_file_label)
 
-        # Model selection - detected from disk, nothing bundled or downloaded.
         model_group = QGroupBox("Upscale Model (ONNX)")
         model_layout = QVBoxLayout(model_group)
 
@@ -361,7 +335,8 @@ class MainWindow(QMainWindow):
 
         model_row = QHBoxLayout()
         self._upscale_model_combo = QComboBox()
-        model_row.addWidget(self._upscale_model_combo)
+        self._configure_elided_combo(self._upscale_model_combo)
+        model_row.addWidget(self._upscale_model_combo, stretch=1)
         self._upscale_refresh_button = QPushButton("Refresh")
         self._upscale_refresh_button.clicked.connect(self._on_upscale_refresh_models)
         model_row.addWidget(self._upscale_refresh_button)
@@ -374,7 +349,6 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(model_group)
 
-        # Action buttons
         self._run_upscale_button = QPushButton("Upscale")
         self._run_upscale_button.setEnabled(False)
         self._run_upscale_button.clicked.connect(self._on_run_upscale)
@@ -426,8 +400,12 @@ class MainWindow(QMainWindow):
         )
         if not file_path:
             return
+        self._load_image_file(Path(file_path))
 
-        path = Path(file_path)
+    def _on_image_dropped(self, file_path: str) -> None:
+        self._load_image_file(Path(file_path))
+
+    def _load_image_file(self, path: Path) -> None:
         try:
             image = Image.open(path)
             image.load()
@@ -633,6 +611,9 @@ class MainWindow(QMainWindow):
         models = detect_upscale_models()
         for model in models:
             self._upscale_model_combo.addItem(model.name, userData=model.path)
+            self._upscale_model_combo.setItemData(
+                self._upscale_model_combo.count() - 1, model.name, Qt.ToolTipRole
+            )
 
         if not models:
             self._upscale_model_status_label.setText(
@@ -757,6 +738,20 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _configure_elided_combo(combo: QComboBox) -> None:
+        """Keep a combo box at a fixed width regardless of item text length.
+
+        Long entries are elided with "..." rather than stretching the combo
+        (and the panel around it); hovering an entry (open or closed) shows
+        its full text via tooltip.
+        """
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(20)
+        combo.view().setTextElideMode(Qt.ElideRight)
+        combo.currentIndexChanged.connect(lambda _=None, c=combo: c.setToolTip(c.currentText()))
+        combo.setToolTip(combo.currentText())
+
     def _set_busy(self, busy: bool, status_message: str) -> None:
         self._progress_bar.setVisible(busy)
         self._remove_bg_button.setEnabled(not busy and self._original_image is not None)
@@ -787,8 +782,8 @@ class MainWindow(QMainWindow):
         self._undo_button.setEnabled(bool(self._undo_stack))
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt override signature
-        # The app always launches full screen; F11/Esc lets the user toggle back
-        # to a normal window if they need access to the OS window chrome.
+        # F11/Esc toggles full screen; the window launches in normal
+        # (resizable, native title bar) mode by default.
         if event.key() in (Qt.Key_F11, Qt.Key_Escape):
             if self.isFullScreen():
                 self.showNormal()

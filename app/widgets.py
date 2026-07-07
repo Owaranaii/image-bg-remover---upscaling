@@ -36,25 +36,74 @@ def _checkerboard_pixmap(width: int, height: int, tile: int = 12) -> QPixmap:
 
 
 class _ImageCanvas(QLabel):
-    """QLabel that reports precise click position and modifier state."""
+    """QLabel that reports click position/modifier state and drag-to-pan deltas.
+
+    A press only becomes a "click" (for wand selection) if the mouse never
+    moves past a small threshold before release; past that threshold it's
+    treated as a pan drag instead, so the two gestures share the same button
+    without conflicting.
+    """
 
     clicked = Signal(QPoint, bool)  # local position, shift_held
+    dragged = Signal(QPoint)  # movement delta since the previous drag event
+
+    _DRAG_THRESHOLD_PX = 4
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._press_pos: Optional[QPoint] = None
+        self._last_drag_pos: Optional[QPoint] = None
+        self._is_dragging = False
+        self._idle_cursor = QCursor(Qt.OpenHandCursor)
+        self.setCursor(self._idle_cursor)
+
+    def set_idle_cursor(self, cursor: QCursor) -> None:
+        """Cursor shown whenever the canvas isn't actively being dragged."""
+        self._idle_cursor = cursor
+        if not self._is_dragging:
+            self.setCursor(cursor)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override signature
         if event.button() == Qt.LeftButton:
-            shift_held = bool(event.modifiers() & Qt.ShiftModifier)
-            self.clicked.emit(event.pos(), shift_held)
+            self._press_pos = event.pos()
+            self._last_drag_pos = event.pos()
+            self._is_dragging = False
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt override signature
+        if event.buttons() & Qt.LeftButton and self._press_pos is not None:
+            if not self._is_dragging:
+                moved = (event.pos() - self._press_pos).manhattanLength()
+                if moved > self._DRAG_THRESHOLD_PX:
+                    self._is_dragging = True
+                    self.setCursor(QCursor(Qt.ClosedHandCursor))
+            if self._is_dragging:
+                self.dragged.emit(event.pos() - self._last_drag_pos)
+                self._last_drag_pos = event.pos()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt override signature
+        if event.button() == Qt.LeftButton:
+            if not self._is_dragging and self._press_pos is not None:
+                shift_held = bool(event.modifiers() & Qt.ShiftModifier)
+                self.clicked.emit(event.pos(), shift_held)
+            self.setCursor(self._idle_cursor)
+            self._press_pos = None
+            self._last_drag_pos = None
+            self._is_dragging = False
+        super().mouseReleaseEvent(event)
 
 
 class _ZoomableScrollArea(QScrollArea):
     """QScrollArea that turns the mouse wheel into a zoom request.
 
-    Plain wheel scroll zooms in/out (no modifier needed); panning is still
-    available via the scrollbars/drag.
+    Plain wheel scroll zooms in/out (no modifier needed); panning is done by
+    left-click-dragging the image itself (see `_ImageCanvas`). Optionally
+    also accepts a dropped image file, emitting `file_dropped` with its path.
     """
 
     zoom_requested = Signal(int)  # positive = zoom in, negative = zoom out
+    file_dropped = Signal(str)  # local filesystem path of a dropped file
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt override signature
         if event.angleDelta().y() != 0:
@@ -62,6 +111,27 @@ class _ZoomableScrollArea(QScrollArea):
             event.accept()
         else:
             super().wheelEvent(event)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt override signature
+        if self.acceptDrops() and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt override signature
+        if self.acceptDrops() and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt override signature
+        urls = event.mimeData().urls() if self.acceptDrops() else []
+        local_paths = [url.toLocalFile() for url in urls if url.isLocalFile()]
+        if local_paths:
+            self.file_dropped.emit(local_paths[0])
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
 
 
 class ImageViewer(QWidget):
@@ -71,16 +141,25 @@ class ImageViewer(QWidget):
     - A translucent selection overlay can be drawn on top (used by the magic wand)
       without mutating the underlying image data.
     - Zoom is manual (buttons or plain mouse-wheel scroll) with a "Fit" option;
-      panning uses the surrounding scroll area's scrollbars.
+      panning is done by left-click-dragging the image directly.
+    - Optionally accepts a dropped image file (see `accept_drops`).
     """
 
     pixel_clicked = Signal(int, int, bool)  # image_x, image_y, shift_held
+    file_dropped = Signal(str)  # local filesystem path of a dropped image file
 
     _OVERLAY_COLOR = (255, 140, 0, 110)  # translucent orange highlight
 
-    def __init__(self, title: str, selectable: bool = False, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        selectable: bool = False,
+        accept_drops: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self._selectable = selectable
+        self._accept_drops = accept_drops
 
         self._base_image: Optional[Image.Image] = None  # unscaled RGBA
         self._selection_mask: Optional[np.ndarray] = None
@@ -127,6 +206,18 @@ class ImageViewer(QWidget):
         self._scroll_area.setWidgetResizable(False)
         self._scroll_area.setAlignment(Qt.AlignCenter)
         self._scroll_area.zoom_requested.connect(self._step_zoom)
+        self._image_label.dragged.connect(self._on_canvas_dragged)
+
+        if self._accept_drops:
+            self._scroll_area.setAcceptDrops(True)
+            self._scroll_area.file_dropped.connect(self.file_dropped)
+
+        self._empty_text = (
+            "No image loaded\nDrag & drop an image here, or use Open Image..."
+            if self._accept_drops
+            else "No image loaded"
+        )
+        self._image_label.setText(self._empty_text)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -143,7 +234,7 @@ class ImageViewer(QWidget):
         if image is None:
             self._base_image = None
             self._full_res_pixmap = None
-            self._image_label.setText("No image loaded")
+            self._image_label.setText(self._empty_text)
             self._image_label.setPixmap(QPixmap())
             self._image_label.resize(self._image_label.sizeHint())
             self._update_zoom_label()
@@ -161,7 +252,7 @@ class ImageViewer(QWidget):
 
     def set_wand_cursor(self, active: bool) -> None:
         """Show a crosshair cursor when magic-wand click mode is active."""
-        self._image_label.setCursor(QCursor(Qt.CrossCursor) if active else QCursor(Qt.ArrowCursor))
+        self._image_label.set_idle_cursor(QCursor(Qt.CrossCursor if active else Qt.OpenHandCursor))
 
     def clear(self) -> None:
         """Reset the viewer to its empty state."""
@@ -256,3 +347,10 @@ class ImageViewer(QWidget):
         width, height = self._base_image.size
         if 0 <= image_x < width and 0 <= image_y < height:
             self.pixel_clicked.emit(image_x, image_y, shift_held)
+
+    def _on_canvas_dragged(self, delta: QPoint) -> None:
+        """Pan the scroll area by the same amount the mouse moved (dragged content follows the cursor)."""
+        h_bar = self._scroll_area.horizontalScrollBar()
+        v_bar = self._scroll_area.verticalScrollBar()
+        h_bar.setValue(h_bar.value() - delta.x())
+        v_bar.setValue(v_bar.value() - delta.y())
