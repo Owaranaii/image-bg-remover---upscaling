@@ -13,7 +13,7 @@ def main() -> int:
     app.setStyle("Fusion")
 
     window = MainWindow()
-    window.showFullScreen()
+    window.show()
 
     return app.exec()
 
