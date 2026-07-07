@@ -64,10 +64,18 @@ class OnnxUpscaler:
     `OnnxUpscaler` (or call `load`) when the user switches models.
     """
 
+    # Map ONNX Runtime's reported input tensor type strings to numpy dtypes.
+    _ORT_TYPE_TO_NUMPY = {
+        "tensor(float)": np.float32,
+        "tensor(float16)": np.float16,
+        "tensor(double)": np.float64,
+    }
+
     def __init__(self) -> None:
         self._session: Optional["ort.InferenceSession"] = None
         self._loaded_path: Optional[Path] = None
         self._input_name: Optional[str] = None
+        self._input_dtype: np.dtype = np.float32
 
     @property
     def loaded_model_path(self) -> Optional[Path]:
@@ -78,7 +86,25 @@ class OnnxUpscaler:
             return
         logger.info("Loading upscale model: %s", model_path)
         self._session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
-        self._input_name = self._session.get_inputs()[0].name
+        model_input = self._session.get_inputs()[0]
+        self._input_name = model_input.name
+
+        # Some models (e.g. AnimeJaNai HD, and other fp16-exported ONNX
+        # models) expect a float16 input tensor rather than float32. Detect
+        # this from the model's declared input type so we feed it the dtype
+        # it actually wants, instead of hardcoding float32 for every model.
+        ort_type = getattr(model_input, "type", "tensor(float)")
+        numpy_dtype = self._ORT_TYPE_TO_NUMPY.get(ort_type)
+        if numpy_dtype is None:
+            logger.warning(
+                "Unrecognized ONNX input type '%s' for %s; defaulting to float32",
+                ort_type,
+                model_path,
+            )
+            numpy_dtype = np.float32
+        self._input_dtype = numpy_dtype
+        logger.info("Model input dtype: %s (%s)", ort_type, numpy_dtype)
+
         self._loaded_path = model_path
 
     def upscale(self, image: Image.Image) -> Image.Image:
@@ -91,11 +117,18 @@ class OnnxUpscaler:
 
         rgb_image = image.convert("RGB")
         array = np.asarray(rgb_image).astype(np.float32) / 255.0  # H, W, 3
-        tensor = np.transpose(array, (2, 0, 1))[None, ...].astype(np.float32)  # 1, 3, H, W
+        tensor = np.transpose(array, (2, 0, 1))[None, ...]  # 1, 3, H, W
+        tensor = tensor.astype(self._input_dtype)  # cast to whatever the model expects
 
         logger.info("Running upscale inference on %dx%d image", *rgb_image.size)
         outputs = self._session.run(None, {self._input_name: tensor})
         output = outputs[0]
+
+        # Output may come back as float16 (e.g. from fp16 models) - upcast to
+        # float32 before doing any arithmetic in _postprocess, since numpy's
+        # float16 math is slow and can lose precision in the clip/round steps.
+        if output.dtype != np.float32:
+            output = output.astype(np.float32)
 
         return self._postprocess(output)
 
