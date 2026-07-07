@@ -24,3 +24,15 @@ AVAILABLE_MODELS = {
 }
 
 DEFAULT_MODEL_LABEL = "Anime (isnet-anime) - Recommended"
+
+# Magic wand defaults
+DEFAULT_WAND_TOLERANCE = 32
+MAX_WAND_TOLERANCE = 255
+
+# Zoom limits and step factor used by ImageViewer
+MIN_ZOOM = 0.1
+MAX_ZOOM = 8.0
+ZOOM_STEP_FACTOR = 1.25
+
+# Number of prior edits kept for the "Undo Last Edit" action
+UNDO_STACK_LIMIT = 10

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
+import numpy as np
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QColor
@@ -27,9 +28,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.config import APP_NAME, AVAILABLE_MODELS, DEFAULT_MODEL_LABEL, SUPPORTED_EXTENSIONS
+from app.config import (
+    APP_NAME,
+    AVAILABLE_MODELS,
+    DEFAULT_MODEL_LABEL,
+    DEFAULT_WAND_TOLERANCE,
+    MAX_WAND_TOLERANCE,
+    SUPPORTED_EXTENSIONS,
+    UNDO_STACK_LIMIT,
+)
 from app.logger import get_logger
 from app.processing import BackgroundRemover, RemovalOptions, start_removal_thread
+from app.selection import apply_keep_only_selected, apply_remove_selected, flood_select
 from app.widgets import ImageViewer
 
 logger = get_logger()
@@ -48,6 +58,11 @@ class MainWindow(QMainWindow):
         self._result_image: Optional[Image.Image] = None
         self._current_file_path: Optional[Path] = None
         self._bg_color: Optional[QColor] = None
+
+        # Magic wand state: current selection mask (H, W bool, matches _result_image)
+        # and a bounded undo stack of previous full-res result images.
+        self._selection_mask: Optional[np.ndarray] = None
+        self._undo_stack: List[Image.Image] = []
 
         # Keep references alive while the background thread runs.
         self._thread = None
@@ -174,13 +189,49 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(options_group)
 
-        # Magic wand placeholder
-        selection_group = QGroupBox("Selection Tools")
-        selection_layout = QVBoxLayout(selection_group)
-        self._magic_wand_button = QPushButton("Magic Wand (Coming Soon)")
-        self._magic_wand_button.clicked.connect(self._on_magic_wand_placeholder)
-        selection_layout.addWidget(self._magic_wand_button)
-        layout.addWidget(selection_group)
+        # Magic wand selection tools
+        wand_group = QGroupBox("Magic Wand")
+        wand_layout = QVBoxLayout(wand_group)
+
+        self._wand_enable_check = QCheckBox("Enable Magic Wand (click result image to select)")
+        self._wand_enable_check.toggled.connect(self._on_wand_toggled)
+        wand_layout.addWidget(self._wand_enable_check)
+
+        wand_form = QFormLayout()
+        self._wand_tolerance_spin = QSpinBox()
+        self._wand_tolerance_spin.setRange(0, MAX_WAND_TOLERANCE)
+        self._wand_tolerance_spin.setValue(DEFAULT_WAND_TOLERANCE)
+        wand_form.addRow("Tolerance:", self._wand_tolerance_spin)
+        wand_layout.addLayout(wand_form)
+
+        wand_hint = QLabel("Click: new selection    Shift+Click: add to selection")
+        wand_hint.setWordWrap(True)
+        wand_hint.setStyleSheet("color: gray; font-size: 11px;")
+        wand_layout.addWidget(wand_hint)
+
+        self._remove_selected_button = QPushButton("Remove Selected")
+        self._remove_selected_button.setEnabled(False)
+        self._remove_selected_button.clicked.connect(self._on_remove_selected)
+        wand_layout.addWidget(self._remove_selected_button)
+
+        self._keep_selected_button = QPushButton("Keep Only Selected")
+        self._keep_selected_button.setEnabled(False)
+        self._keep_selected_button.clicked.connect(self._on_keep_only_selected)
+        wand_layout.addWidget(self._keep_selected_button)
+
+        wand_buttons_row = QHBoxLayout()
+        self._clear_selection_button = QPushButton("Clear Selection")
+        self._clear_selection_button.setEnabled(False)
+        self._clear_selection_button.clicked.connect(self._on_clear_selection)
+        wand_buttons_row.addWidget(self._clear_selection_button)
+
+        self._undo_button = QPushButton("Undo Last Edit")
+        self._undo_button.setEnabled(False)
+        self._undo_button.clicked.connect(self._on_undo_last_edit)
+        wand_buttons_row.addWidget(self._undo_button)
+        wand_layout.addLayout(wand_buttons_row)
+
+        layout.addWidget(wand_group)
 
         # Action buttons
         self._remove_bg_button = QPushButton("Remove Background")
@@ -214,7 +265,8 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self._original_viewer = ImageViewer("Original")
-        self._result_viewer = ImageViewer("Background Removed")
+        self._result_viewer = ImageViewer("Background Removed", selectable=True)
+        self._result_viewer.pixel_clicked.connect(self._on_wand_click)
 
         layout.addWidget(self._original_viewer)
         layout.addWidget(self._result_viewer)
@@ -250,6 +302,7 @@ class MainWindow(QMainWindow):
         self._file_label.setText(str(path))
         self._original_viewer.set_image(image)
         self._result_viewer.clear()
+        self._reset_selection_and_undo()
 
         self._remove_bg_button.setEnabled(True)
         self._save_button.setEnabled(False)
@@ -267,14 +320,6 @@ class MainWindow(QMainWindow):
                 " border: 1px solid gray;"
             )
             self._bg_color_check.setChecked(True)
-
-    def _on_magic_wand_placeholder(self) -> None:
-        QMessageBox.information(
-            self,
-            "Magic Wand",
-            "The Magic Wand / manual selection tool is not implemented yet.\n"
-            "This is a placeholder for a future release.",
-        )
 
     def _on_remove_background(self) -> None:
         if self._original_image is None:
@@ -311,14 +356,74 @@ class MainWindow(QMainWindow):
         self._thread.start()
 
     def _on_removal_finished(self, result_image: Image.Image) -> None:
-        self._result_image = result_image
-        self._result_viewer.set_image(result_image)
+        self._result_image = result_image.convert("RGBA")
+        self._result_viewer.set_image(self._result_image)
+        self._reset_selection_and_undo()
         self._save_button.setEnabled(True)
         self._set_busy(False, "Background removed successfully.")
 
     def _on_removal_error(self, message: str) -> None:
         QMessageBox.critical(self, "Background Removal Failed", message)
         self._set_busy(False, "Background removal failed.")
+
+    def _on_wand_toggled(self, enabled: bool) -> None:
+        self._result_viewer.set_wand_cursor(enabled)
+
+    def _on_wand_click(self, image_x: int, image_y: int, shift_held: bool) -> None:
+        if not self._wand_enable_check.isChecked() or self._result_image is None:
+            return
+
+        rgba_array = np.array(self._result_image)
+        tolerance = self._wand_tolerance_spin.value()
+        new_region = flood_select(rgba_array, image_x, image_y, tolerance)
+
+        if shift_held and self._selection_mask is not None:
+            self._selection_mask = self._selection_mask | new_region
+        else:
+            self._selection_mask = new_region
+
+        self._result_viewer.set_selection_overlay(self._selection_mask)
+        self._update_wand_button_states()
+
+        selected_pixels = int(self._selection_mask.sum())
+        self.statusBar().showMessage(f"Selection: {selected_pixels:,} pixel(s)")
+
+    def _on_remove_selected(self) -> None:
+        self._apply_selection_edit(apply_remove_selected, "Removed selected area.")
+
+    def _on_keep_only_selected(self) -> None:
+        self._apply_selection_edit(apply_keep_only_selected, "Kept only the selected area.")
+
+    def _apply_selection_edit(self, operation, status_message: str) -> None:
+        if self._result_image is None or self._selection_mask is None or not self._selection_mask.any():
+            QMessageBox.information(self, "No Selection", "Use the Magic Wand to select an area first.")
+            return
+
+        self._push_undo_snapshot()
+
+        rgba_array = np.array(self._result_image)
+        edited_array = operation(rgba_array, self._selection_mask)
+        self._result_image = Image.fromarray(edited_array, mode="RGBA")
+
+        self._selection_mask = None
+        self._result_viewer.set_image(self._result_image)
+        self._update_wand_button_states()
+        self.statusBar().showMessage(status_message)
+
+    def _on_clear_selection(self) -> None:
+        self._selection_mask = None
+        self._result_viewer.set_selection_overlay(None)
+        self._update_wand_button_states()
+        self.statusBar().showMessage("Selection cleared.")
+
+    def _on_undo_last_edit(self) -> None:
+        if not self._undo_stack:
+            return
+        self._result_image = self._undo_stack.pop()
+        self._selection_mask = None
+        self._result_viewer.set_image(self._result_image)
+        self._update_wand_button_states()
+        self.statusBar().showMessage("Reverted last edit.")
 
     def _on_save_result(self) -> None:
         if self._result_image is None:
@@ -362,6 +467,28 @@ class MainWindow(QMainWindow):
         self._remove_bg_button.setEnabled(not busy and self._original_image is not None)
         self._open_button.setEnabled(not busy)
         self.statusBar().showMessage(status_message)
+
+    def _push_undo_snapshot(self) -> None:
+        """Save the current result image so it can be restored via 'Undo Last Edit'."""
+        if self._result_image is None:
+            return
+        self._undo_stack.append(self._result_image.copy())
+        if len(self._undo_stack) > UNDO_STACK_LIMIT:
+            self._undo_stack.pop(0)
+        self._undo_button.setEnabled(True)
+
+    def _reset_selection_and_undo(self) -> None:
+        """Clear any active wand selection and undo history (used on new file/new removal)."""
+        self._selection_mask = None
+        self._undo_stack.clear()
+        self._update_wand_button_states()
+
+    def _update_wand_button_states(self) -> None:
+        has_selection = self._selection_mask is not None and bool(self._selection_mask.any())
+        self._remove_selected_button.setEnabled(has_selection)
+        self._keep_selected_button.setEnabled(has_selection)
+        self._clear_selection_button.setEnabled(has_selection)
+        self._undo_button.setEnabled(bool(self._undo_stack))
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override signature
         if self._thread is not None and self._thread.isRunning():
