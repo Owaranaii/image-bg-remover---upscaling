@@ -48,12 +48,16 @@ class _ImageCanvas(QLabel):
 
 
 class _ZoomableScrollArea(QScrollArea):
-    """QScrollArea that turns Ctrl+wheel into a zoom request instead of scrolling."""
+    """QScrollArea that turns the mouse wheel into a zoom request.
+
+    Plain wheel scroll zooms in/out (no modifier needed); panning is still
+    available via the scrollbars/drag.
+    """
 
     zoom_requested = Signal(int)  # positive = zoom in, negative = zoom out
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt override signature
-        if event.modifiers() & Qt.ControlModifier:
+        if event.angleDelta().y() != 0:
             self.zoom_requested.emit(1 if event.angleDelta().y() > 0 else -1)
             event.accept()
         else:
@@ -66,8 +70,8 @@ class ImageViewer(QWidget):
     - Transparency is visualized with a checkerboard background.
     - A translucent selection overlay can be drawn on top (used by the magic wand)
       without mutating the underlying image data.
-    - Zoom is manual (buttons or Ctrl+scroll) with a "Fit" option; panning uses the
-      surrounding scroll area's scrollbars.
+    - Zoom is manual (buttons or plain mouse-wheel scroll) with a "Fit" option;
+      panning uses the surrounding scroll area's scrollbars.
     """
 
     pixel_clicked = Signal(int, int, bool)  # image_x, image_y, shift_held

@@ -46,8 +46,19 @@ def apply_remove_selected(rgba_array: np.ndarray, mask: np.ndarray) -> np.ndarra
     return result
 
 
-def apply_keep_only_selected(rgba_array: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """Return a copy of rgba_array with alpha set to 0 wherever mask is False."""
-    result = rgba_array.copy()
-    result[~mask, 3] = 0
+def apply_keep_selected(
+    result_rgba_array: np.ndarray, source_rgba_array: np.ndarray, mask: np.ndarray
+) -> np.ndarray:
+    """Return a copy of `result_rgba_array` with the selected pixels restored
+    from `source_rgba_array` *in addition to* whatever is already present.
+
+    Unlike a destructive "keep only" operation, this never clears any existing
+    content outside the selection — it only pulls the selected region back in
+    (fully opaque) from the source (typically the original image), which is
+    useful for restoring a piece the automatic background removal cut away.
+    """
+    result = result_rgba_array.copy()
+    restored = source_rgba_array[mask, :3]
+    result[mask, :3] = restored
+    result[mask, 3] = 255
     return result
